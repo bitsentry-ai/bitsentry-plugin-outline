@@ -105,7 +105,7 @@ Deletion moves a document to trash; permanent deletion is not exposed.
 
 Pagination defaults to 25 results at offset 0, with a maximum page size of 100.
 Search queries are capped at 500 characters and HTTP response bodies are capped
-at 2 MiB. Provider results contain `data` and `pagination`. Requests honor
+at 4 MiB. Provider results contain `data` and `pagination`. Requests honor
 cancellation and deadlines, with a maximum 30-second timeout. Read actions
 automatically back off and retry transient 429/5xx responses (honoring
 `Retry-After`), while write actions are never automatically retried. HTTP and

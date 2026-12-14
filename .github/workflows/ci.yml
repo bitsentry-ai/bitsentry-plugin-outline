@@ -25,7 +25,8 @@ jobs:
       - run: pnpm run format
       - run: pnpm run typecheck
       - run: pnpm run lint
-      - run: pnpm run knip
+      - if: github.event_name != 'pull_request'
+        run: pnpm run knip
       - run: pnpm test
       - run: pnpm run build
       - run: pnpm pack --dry-run

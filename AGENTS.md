@@ -5,7 +5,7 @@
 ## Hard stops
 
 - Never run the debug CLI with `--action`, or any action, against a real Outline workspace unless asked, and never pass `--confirm-write` on your own.
-- Never commit an auth file or put credentials on the command line (use `BITSENTRY_PLUGIN_AUTH_FILE`). Never log or echo API keys, server error bodies or document content.
+- Never commit an auth file or put credentials on the command line (use `BITSENTRY_PLUGIN_AUTH_FILE`). Never log or echo API keys, raw server error bodies, or document content; only redacted allowlisted Outline error code/message fields may be returned in action error results.
 - Keep the mutation defaults: new documents are unpublished drafts, delete needs `confirmDelete: true` and only trashes. Omitting `text` keeps the body; an empty string clears it. After a write times out, reconcile before retrying.
 - Requests go only to Outline cloud or an exact HTTPS base in `OUTLINE_ALLOWED_BASE_URLS` (or backwards-compatible `OUTLINE_ALLOWED_API_BASES`), with redirects refused.
 

@@ -11,7 +11,6 @@ import {
 } from "@bitsentry/plugin-sdk";
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
-  DEFAULT_MAX_BODY_BYTES,
   fetchJson,
   formatRedactedHttpError,
   parseAllowedBaseUrls,
@@ -31,7 +30,7 @@ const DEFAULT_API_BASE = "https://app.getoutline.com/api";
 const MAX_TITLE_LENGTH = 100;
 const MAX_TEXT_LENGTH = 1_536_000;
 const MAX_SEARCH_QUERY_LENGTH = 500;
-const MAX_RESPONSE_BYTES = DEFAULT_MAX_BODY_BYTES;
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_CODE_CHARS = 80;
 const MAX_ERROR_MESSAGE_CHARS = 240;
 const MAX_READ_RETRIES = 2;
@@ -39,24 +38,25 @@ const BASE_BACKOFF_MS = 250;
 const MAX_BACKOFF_MS = 5_000;
 
 const VALID_EDIT_MODES = new Set(["replace", "append", "prepend"]);
+const AMBIGUOUS_WRITE_HTTP_STATUSES = new Set([502, 503, 504]);
 
-const ERROR_CODE_STATUS: Record<string, number> = {
-  bad_request: 400,
-  invalid_request: 400,
-  validation_error: 400,
-  authentication_required: 401,
-  unauthorized: 401,
-  payment_required: 402,
-  authorization_error: 403,
-  forbidden: 403,
-  not_found: 404,
-  conflict: 409,
-  unprocessable_entity: 422,
-  rate_limit_exceeded: 429,
-  too_many_requests: 429,
-  internal_error: 500,
-  service_unavailable: 503,
-};
+const ERROR_CODE_STATUS = new Map<string, number>([
+  ["bad_request", 400],
+  ["invalid_request", 400],
+  ["validation_error", 400],
+  ["authentication_required", 401],
+  ["unauthorized", 401],
+  ["payment_required", 402],
+  ["authorization_error", 403],
+  ["forbidden", 403],
+  ["not_found", 404],
+  ["conflict", 409],
+  ["unprocessable_entity", 422],
+  ["rate_limit_exceeded", 429],
+  ["too_many_requests", 429],
+  ["internal_error", 500],
+  ["service_unavailable", 503],
+]);
 
 type SafeOutlineError = {
   code?: string;
@@ -109,6 +109,16 @@ function authorizedBase(value: unknown): string {
   return formatNormalizedUrl(
     validateBaseUrl(base, { allowedOrigins: allowed, preservePath: true }),
   );
+}
+
+function requireAccessToken(value: unknown): string {
+  const token = requireString(value, "accessToken");
+  if (/[\s\p{Cc}]/u.test(token)) {
+    throw new Error(
+      "accessToken must not contain whitespace or control characters",
+    );
+  }
+  return token;
 }
 
 function requireNonBlankString(value: unknown, name: string): string {
@@ -325,7 +335,7 @@ function resolveApiErrorStatus(error: SafeOutlineError): number {
     return error.status;
   }
   if (error.code !== undefined) {
-    const mapped = ERROR_CODE_STATUS[error.code.toLowerCase()];
+    const mapped = ERROR_CODE_STATUS.get(error.code.toLowerCase());
     if (mapped !== undefined) {
       return mapped;
     }
@@ -417,14 +427,24 @@ function handleFetchFailure(
 ): DesktopPluginCodeActionHandlerResult {
   if (result.status >= 400) {
     const error = parseErrorBody(result.bodyText, method, token);
-    const summary = buildErrorSummary(method, result.status, error);
+    const baseSummary = buildErrorSummary(method, result.status, error);
+    let summary = baseSummary;
+    if (
+      riskLevel === "write" &&
+      AMBIGUOUS_WRITE_HTTP_STATUSES.has(result.status)
+    ) {
+      summary = `${baseSummary}.${writeReconciliationNote(riskLevel)}`;
+    }
     const data = buildErrorData(error, result.status, result.headers);
     return pluginError(result.status, summary, data);
   }
+  const safeError =
+    redactErrorField(result.error, MAX_ERROR_MESSAGE_CHARS, token) ??
+    "Request failed.";
   if (result.status >= 200 && result.status < 300) {
     return pluginError(
       502,
-      `${result.error}${writeReconciliationNote(riskLevel)}`,
+      `${safeError}${writeReconciliationNote(riskLevel)}`,
     );
   }
   if (result.timedOut === true) {
@@ -433,7 +453,10 @@ function handleFetchFailure(
       `Outline ${method} timed out.${writeReconciliationNote(riskLevel)}`,
     );
   }
-  return pluginError(502, `Outline ${method} failed: ${result.error}`);
+  return pluginError(
+    502,
+    `Outline ${method} failed: ${safeError}${writeReconciliationNote(riskLevel)}`,
+  );
 }
 
 function handleDeletePayload(
@@ -452,7 +475,7 @@ function handleDeletePayload(
     "Outline documents.delete completed with warning: response did not confirm deletion; verify document state before retrying",
     {
       id: documentId,
-      deleted: true,
+      deleted: false,
       unconfirmed: true,
       warning:
         "Outline returned HTTP 2xx without success: true; verify document state before retrying.",
@@ -536,7 +559,7 @@ async function request(
   riskLevel: DesktopPluginActionRiskLevel,
 ): Promise<DesktopPluginCodeActionHandlerResult> {
   const base = authorizedBase(context.config?.endpoint ?? context.auth.apiBase);
-  const token = requireString(context.auth.accessToken, "accessToken");
+  const token = requireAccessToken(context.auth.accessToken);
   const body = buildParameters(context, method);
   const preflightError = checkOperationPreflight(context, method);
   if (preflightError !== undefined) {

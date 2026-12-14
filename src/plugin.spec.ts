@@ -5,7 +5,6 @@ import {
   type DesktopCodePluginAction,
   type DesktopPluginCodeActionHandlerResult,
 } from "@bitsentry/plugin-sdk";
-import { DEFAULT_MAX_BODY_BYTES } from "@bitsentry/plugin-sdk/http";
 import { isPlainRecord } from "@bitsentry/plugin-sdk/parsers";
 import {
   createJsonResponse,
@@ -19,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { plugin } from "./plugin.js";
 
 const TOKEN = "ol_api_secret_token_value_123456";
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const OUTLINE_OK_BODY = { ok: true, data: { id: "doc-1", title: "Runbook" } };
 
 let originalFetch: typeof fetch;
@@ -43,6 +43,7 @@ function executeAction(
   actionId: string,
   input: Record<string, unknown>,
   options?: {
+    accessToken?: string;
     apiBase?: string;
     config?: Record<string, unknown>;
     operation?: {
@@ -52,7 +53,9 @@ function executeAction(
     };
   },
 ): Promise<DesktopPluginCodeActionHandlerResult> {
-  const auth: Record<string, unknown> = { accessToken: TOKEN };
+  const auth: Record<string, unknown> = {
+    accessToken: options?.accessToken ?? TOKEN,
+  };
   if (options?.apiBase !== undefined) {
     auth.apiBase = options.apiBase;
   }
@@ -308,6 +311,23 @@ describe("Outline destination allowlist and HTTPS enforcement", () => {
     expect(stub.calls).toHaveLength(0);
   });
 
+  it("refuses access tokens containing embedded newlines or control characters without leaking the token", async () => {
+    const badToken = "ol_api_secret_part1\npart2_secret";
+    const stub = installFetch([{ json: OUTLINE_OK_BODY }]);
+
+    const error = await executeAction(
+      "get_document",
+      { id: "doc-1" },
+      { accessToken: badToken },
+    ).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).toMatch(/whitespace or control characters/);
+    expect(String(error)).not.toContain("secret_part1");
+    expect(String(error)).not.toContain("part2_secret");
+    expect(stub.calls).toHaveLength(0);
+  });
+
   it("returns an error when the server attempts an HTTP redirect", async () => {
     const stub = installFetch([
       { status: 302, headers: { location: "https://evil.example.com/api" } },
@@ -322,25 +342,79 @@ describe("Outline destination allowlist and HTTPS enforcement", () => {
   });
 });
 
-describe("Outline mutation parameters and safety", () => {
-  it("sends update_document with lastRevision and editMode", async () => {
+describe("Outline read and mutation parameters", () => {
+  it("builds list_collections, list_documents, and search_documents payloads", async () => {
     const stub = installFetch([
-      { json: { ok: true, data: { id: "doc-1", revision: 5 } } },
+      { json: { ok: true, data: [], pagination: { offset: 0, limit: 25 } } },
+      { json: { ok: true, data: [], pagination: { offset: 10, limit: 50 } } },
+      { json: { ok: true, data: [], pagination: { offset: 0, limit: 25 } } },
     ]);
 
-    const result = await executeAction("update_document", {
+    await executeAction("list_collections", {});
+    await executeAction("list_documents", {
+      collectionId: " col-1 ",
+      limit: 50,
+      offset: 10,
+    });
+    await executeAction("search_documents", {
+      query: "  database failover  ",
+      collectionId: " col-2 ",
+    });
+
+    expect(parseRequestBody(stub, 0)).toEqual({ limit: 25, offset: 0 });
+    expect(parseRequestBody(stub, 1)).toEqual({
+      limit: 50,
+      offset: 10,
+      collectionId: "col-1",
+    });
+    expect(parseRequestBody(stub, 2)).toEqual({
+      limit: 25,
+      offset: 0,
+      query: "database failover",
+      collectionId: "col-2",
+    });
+  });
+
+  it("sends update_document with lastRevision, editMode, empty text clearing, and title-only updates", async () => {
+    const stub = installFetch([
+      { json: { ok: true, data: { id: "doc-1", revision: 5 } } },
+      { json: { ok: true, data: { id: "doc-1", revision: 6 } } },
+      { json: { ok: true, data: { id: "doc-1", revision: 7 } } },
+    ]);
+
+    const appendResult = await executeAction("update_document", {
       id: " doc-1 ",
       text: "Updated body",
       editMode: "append",
       lastRevision: 4,
     });
+    const clearResult = await executeAction("update_document", {
+      id: "doc-1",
+      text: "",
+    });
+    const titleResult = await executeAction("update_document", {
+      id: "doc-1",
+      title: "Renamed",
+      editMode: "replace",
+    });
 
-    expect(result.ok).toBe(true);
-    expect(parseRequestBody(stub)).toEqual({
+    expect(appendResult.ok).toBe(true);
+    expect(clearResult.ok).toBe(true);
+    expect(titleResult.ok).toBe(true);
+    expect(parseRequestBody(stub, 0)).toEqual({
       id: "doc-1",
       text: "Updated body",
       editMode: "append",
       lastRevision: 4,
+    });
+    expect(parseRequestBody(stub, 1)).toEqual({
+      id: "doc-1",
+      text: "",
+      editMode: "replace",
+    });
+    expect(parseRequestBody(stub, 2)).toEqual({
+      id: "doc-1",
+      title: "Renamed",
     });
   });
 
@@ -386,7 +460,7 @@ describe("Outline mutation parameters and safety", () => {
     expect(parseRequestBody(stub)).toEqual({ id: "doc-1", permanent: false });
   });
 
-  it("defaults create_document to unpublished draft and caps search query length", async () => {
+  it("defaults create_document to unpublished draft and enforces title and search query limits", async () => {
     const stub = installFetch([{ json: OUTLINE_OK_BODY }]);
 
     const result = await executeAction("create_document", {
@@ -403,6 +477,13 @@ describe("Outline mutation parameters and safety", () => {
       publish: false,
     });
 
+    await expect(
+      executeAction("create_document", {
+        collectionId: "col-1",
+        title: "t".repeat(101),
+        text: "Body",
+      }),
+    ).rejects.toThrow(/100 characters/);
     await expect(
       executeAction("search_documents", { query: "q".repeat(501) }),
     ).rejects.toThrow(/query must be at most 500 characters/);
@@ -437,8 +518,50 @@ describe("Outline 429 Retry-After backoff vs write non-retry", () => {
     expect(stub.calls).toHaveLength(2);
   });
 
-  it("never retries write actions on 429 and returns retryAfter details", async () => {
+  it("does not retry reads when Retry-After exceeds max backoff and returns retryAfter metadata", async () => {
     const stub = installFetch([
+      {
+        status: 429,
+        headers: { "retry-after": "30" },
+        json: {
+          ok: false,
+          error: "rate_limit_exceeded",
+          message: "Try again later",
+        },
+      },
+      { json: OUTLINE_OK_BODY },
+    ]);
+
+    const result = await executeAction("get_document", { id: "doc-1" });
+
+    expect(stub.calls).toHaveLength(1);
+    expect(result.ok).toBe(false);
+    expect(result.status).toBe(429);
+    expect(result.data).toEqual({
+      error: "rate_limit_exceeded",
+      message: "Try again later",
+      retryAfter: "30",
+      retryAfterMs: 30_000,
+    });
+  });
+
+  it("retries transient 503 on read actions", async () => {
+    vi.useFakeTimers();
+    const stub = installFetch([
+      { status: 503, text: "Service Unavailable" },
+      { json: OUTLINE_OK_BODY },
+    ]);
+
+    const pending = executeAction("get_document", { id: "doc-1" });
+    await vi.advanceTimersByTimeAsync(500);
+    const result = await pending;
+
+    expect(result.ok).toBe(true);
+    expect(stub.calls).toHaveLength(2);
+  });
+
+  it("never retries write actions on 429, 503, or network errors", async () => {
+    const stub429 = installFetch([
       {
         status: 429,
         headers: { "retry-after": "2" },
@@ -451,23 +574,53 @@ describe("Outline 429 Retry-After backoff vs write non-retry", () => {
       { json: OUTLINE_OK_BODY },
     ]);
 
-    const result = await executeAction("create_document", {
+    const result429 = await executeAction("create_document", {
       collectionId: "col-1",
       title: "Postmortem",
       text: "# Summary",
     });
 
-    expect(stub.calls).toHaveLength(1);
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(429);
-    expect(result.summary).toContain("rate_limit_exceeded");
-    expect(result.summary).toContain("Rate limit exceeded");
-    expect(result.data).toEqual({
+    expect(stub429.calls).toHaveLength(1);
+    expect(result429.ok).toBe(false);
+    expect(result429.status).toBe(429);
+    expect(result429.summary).toContain("rate_limit_exceeded");
+    expect(result429.summary).toContain("Rate limit exceeded");
+    expect(result429.data).toEqual({
       error: "rate_limit_exceeded",
       message: "Rate limit exceeded",
       retryAfter: "2",
       retryAfterMs: 2000,
     });
+
+    const stub503 = installFetch([
+      { status: 503, text: "upstream down" },
+      { json: OUTLINE_OK_BODY },
+    ]);
+    const result503 = await executeAction("create_document", {
+      collectionId: "col-1",
+      title: "Postmortem",
+      text: "# Summary",
+    });
+    expect(stub503.calls).toHaveLength(1);
+    expect(result503.ok).toBe(false);
+    expect(result503.status).toBe(503);
+    expect(result503.summary).toMatch(/Verify document state before retrying/);
+
+    const stubNetwork = installFetch([
+      { error: new TypeError("fetch failed (ECONNRESET)") },
+      { json: OUTLINE_OK_BODY },
+    ]);
+    const resultNetwork = await executeAction("create_document", {
+      collectionId: "col-1",
+      title: "Postmortem",
+      text: "# Summary",
+    });
+    expect(stubNetwork.calls).toHaveLength(1);
+    expect(resultNetwork.ok).toBe(false);
+    expect(resultNetwork.status).toBe(502);
+    expect(resultNetwork.summary).toMatch(
+      /Verify document state before retrying/,
+    );
   });
 });
 
@@ -501,7 +654,7 @@ describe("Outline error message preservation, redaction, and response guards", (
     });
   });
 
-  it("preserves status and allowlisted error details on 200 API error envelopes instead of blanket 502", async () => {
+  it("preserves status and allowlisted error details on 200 API error envelopes and guards prototype keys", async () => {
     installFetch([
       {
         status: 200,
@@ -513,41 +666,64 @@ describe("Outline error message preservation, redaction, and response guards", (
           data: { body: "sensitive text" },
         },
       },
+      {
+        status: 200,
+        json: {
+          ok: false,
+          error: "not_found",
+          message: "Document not found",
+        },
+      },
+      {
+        status: 200,
+        json: {
+          ok: false,
+          error: "constructor",
+          message: "Unexpected failure",
+        },
+      },
     ]);
 
-    const result = await executeAction("update_document", {
+    const conflictResult = await executeAction("update_document", {
       id: "doc-1",
       title: "Updated",
       lastRevision: 3,
     });
-
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(409);
-    expect(result.summary).toBe(
+    expect(conflictResult.ok).toBe(false);
+    expect(conflictResult.status).toBe(409);
+    expect(conflictResult.summary).toBe(
       "Outline documents.update failed (conflict): Revision mismatch for Bearer [REDACTED]",
     );
-    expect(result.data).toEqual({
+    expect(conflictResult.data).toEqual({
       error: "conflict",
       message: "Revision mismatch for Bearer [REDACTED]",
     });
+
+    const mappedResult = await executeAction("get_document", { id: "doc-1" });
+    expect(mappedResult.ok).toBe(false);
+    expect(mappedResult.status).toBe(404);
+    expect(mappedResult.data).toEqual({
+      error: "not_found",
+      message: "Document not found",
+    });
+
+    const protoResult = await executeAction("get_document", { id: "doc-1" });
+    expect(protoResult.ok).toBe(false);
+    expect(protoResult.status).toBe(502);
   });
 
   it("does not echo raw non-JSON error bodies", async () => {
     installFetch([
-      createTextResponse(`<html>Upstream error ${TOKEN}</html>`, 503, {
+      createTextResponse(`<html>Upstream error ${TOKEN}</html>`, 400, {
         "content-type": "text/html",
       }),
     ]);
 
-    const result = await executeAction("create_document", {
-      collectionId: "col-1",
-      title: "Draft",
-      text: "Hello",
-    });
+    const result = await executeAction("get_document", { id: "doc-1" });
 
     expect(result.ok).toBe(false);
-    expect(result.status).toBe(503);
-    expect(result.summary).toBe("Outline documents.create failed (HTTP 503)");
+    expect(result.status).toBe(400);
+    expect(result.summary).toBe("Outline documents.info failed (HTTP 400)");
     expect(result.data).toBeUndefined();
   });
 
@@ -579,47 +755,112 @@ describe("Outline error message preservation, redaction, and response guards", (
     expect(deleteResult.summary).toMatch(/completed with warning/i);
     expect(deleteResult.data).toMatchObject({
       id: "doc-1",
-      deleted: true,
+      deleted: false,
       unconfirmed: true,
     });
   });
 
-  it("guards malformed JSON on HTTP 200 without throwing SyntaxError", async () => {
-    installFetch([createTextResponse("{not-valid-json", 200)]);
+  it("guards malformed and non-object JSON on HTTP 200 without throwing", async () => {
+    installFetch([
+      createTextResponse("{not-valid-json", 200),
+      createJsonResponse(["not-a-record"], 200),
+    ]);
 
-    const result = await executeAction("get_document", { id: "doc-1" });
+    const malformedResult = await executeAction("get_document", {
+      id: "doc-1",
+    });
+    expect(malformedResult.ok).toBe(false);
+    expect(malformedResult.status).toBe(502);
+    expect(malformedResult.summary).toMatch(/invalid JSON/i);
 
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(502);
-    expect(result.summary).toMatch(/invalid JSON/i);
+    const arrayResult = await executeAction("get_document", { id: "doc-1" });
+    expect(arrayResult.ok).toBe(false);
+    expect(arrayResult.status).toBe(502);
+    expect(arrayResult.summary).toMatch(/invalid JSON/i);
   });
 
-  it("caps response body size cleanly when exceeding the maximum byte limit", async () => {
+  it("caps response body size cleanly and warns to reconcile on oversized write responses", async () => {
     const oversizedPayload = JSON.stringify({
       ok: true,
-      data: { text: "a".repeat(DEFAULT_MAX_BODY_BYTES + 1024) },
+      data: { text: "a".repeat(MAX_RESPONSE_BYTES + 1024) },
     });
-    installFetch([createTextResponse(oversizedPayload, 200)]);
+    installFetch([
+      createTextResponse(oversizedPayload, 200),
+      createTextResponse(oversizedPayload, 200),
+    ]);
 
-    const result = await executeAction("get_document", { id: "doc-1" });
+    const readResult = await executeAction("get_document", { id: "doc-1" });
+    expect(readResult.ok).toBe(false);
+    expect(readResult.status).toBe(502);
+    expect(readResult.summary).toMatch(/maximum allowed size/i);
 
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(502);
-    expect(result.summary).toMatch(/maximum allowed size/i);
+    const writeResult = await executeAction("create_document", {
+      collectionId: "col-1",
+      title: "Large draft",
+      text: "Body",
+    });
+    expect(writeResult.ok).toBe(false);
+    expect(writeResult.status).toBe(502);
+    expect(writeResult.summary).toMatch(/maximum allowed size/i);
+    expect(writeResult.summary).toMatch(
+      /Verify document state before retrying/,
+    );
   });
 
-  it("refuses expired operation deadlines before issuing a network call", async () => {
-    const stub = installFetch([{ json: OUTLINE_OK_BODY }]);
+  it("handles pre-expired deadlines, pre-aborted signals, mid-flight cancellation, and write timeouts", async () => {
+    const preflightStub = installFetch([{ json: OUTLINE_OK_BODY }]);
 
-    const result = await executeAction(
+    const expiredResult = await executeAction(
       "get_document",
       { id: "doc-1" },
       { operation: { deadlineAt: Date.now() - 100 } },
     );
+    expect(expiredResult.ok).toBe(false);
+    expect(expiredResult.status).toBe(504);
+    expect(expiredResult.summary).toMatch(/deadline exceeded/i);
 
-    expect(result.ok).toBe(false);
-    expect(result.status).toBe(504);
-    expect(result.summary).toMatch(/deadline exceeded/i);
-    expect(stub.calls).toHaveLength(0);
+    const abortedController = new AbortController();
+    abortedController.abort();
+    const abortedResult = await executeAction(
+      "get_document",
+      { id: "doc-1" },
+      { operation: { signal: abortedController.signal } },
+    );
+    expect(abortedResult.ok).toBe(false);
+    expect(abortedResult.status).toBe(502);
+    expect(abortedResult.summary).toMatch(/cancelled/i);
+    expect(preflightStub.calls).toHaveLength(0);
+
+    vi.useFakeTimers();
+    installFetch([{ json: OUTLINE_OK_BODY, delayMs: 5_000 }]);
+    const timeoutPending = executeAction(
+      "create_document",
+      { collectionId: "col-1", title: "Slow", text: "Body" },
+      { operation: { deadlineAt: Date.now() + 100 } },
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    const timeoutResult = await timeoutPending;
+    expect(timeoutResult.ok).toBe(false);
+    expect(timeoutResult.status).toBe(504);
+    expect(timeoutResult.summary).toMatch(/timed out/i);
+    expect(timeoutResult.summary).toMatch(
+      /Verify document state before retrying/,
+    );
+
+    const cancelController = new AbortController();
+    installFetch([{ json: OUTLINE_OK_BODY, delayMs: 5_000 }]);
+    const cancelPending = executeAction(
+      "create_document",
+      { collectionId: "col-1", title: "Cancelled", text: "Body" },
+      { operation: { signal: cancelController.signal } },
+    );
+    cancelController.abort();
+    const cancelResult = await cancelPending;
+    expect(cancelResult.ok).toBe(false);
+    expect(cancelResult.status).toBe(502);
+    expect(cancelResult.summary).toMatch(/cancelled/i);
+    expect(cancelResult.summary).toMatch(
+      /Verify document state before retrying/,
+    );
   });
 });
