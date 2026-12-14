@@ -1,21 +1,19 @@
-import {
-  CURRENT_PLUGIN_CONTRACT_VERSION,
-  pluginError,
-  pluginSuccess,
-  type DesktopCodePlugin,
-  type DesktopCodePluginAction,
-  type DesktopPluginActionRiskLevel,
-  type DesktopPluginCodeActionContext,
-  type DesktopPluginCodeActionHandlerResult,
-  type DesktopPluginFieldDefinition,
+import type {
+  DesktopCodePlugin,
+  DesktopCodePluginAction,
+  DesktopPluginActionRiskLevel,
+  DesktopPluginCodeActionContext,
+  DesktopPluginCodeActionHandlerResult,
+  DesktopPluginFieldDefinition,
 } from "@bitsentry/plugin-sdk";
 import {
-  DEFAULT_HTTP_TIMEOUT_MS,
+  checkOperationDeadline,
   fetchJson,
-  formatRedactedHttpError,
-  parseAllowedBaseUrls,
+  formatNormalizedBaseUrl,
   parseJsonSafely,
   parseRetryAfterMs,
+  redactText,
+  resolveAllowedBaseUrl,
   validateBaseUrl,
   type FetchJsonResult,
 } from "@bitsentry/plugin-sdk/http";
@@ -23,22 +21,24 @@ import {
   isPlainRecord,
   readOptionalRecord,
   readOptionalString,
+  requireSafeInt,
   requireString,
 } from "@bitsentry/plugin-sdk/parsers";
+import {
+  CURRENT_PLUGIN_CONTRACT_VERSION,
+  pluginError,
+  pluginField,
+  pluginSuccess,
+} from "@bitsentry/plugin-sdk/runtime";
 
 const DEFAULT_API_BASE = "https://app.getoutline.com/api";
 const MAX_TITLE_LENGTH = 100;
 const MAX_TEXT_LENGTH = 1_536_000;
 const MAX_SEARCH_QUERY_LENGTH = 500;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const MAX_ERROR_CODE_CHARS = 80;
-const MAX_ERROR_MESSAGE_CHARS = 240;
-const MAX_READ_RETRIES = 2;
-const BASE_BACKOFF_MS = 250;
-const MAX_BACKOFF_MS = 5_000;
-
 const VALID_EDIT_MODES = new Set(["replace", "append", "prepend"]);
-const AMBIGUOUS_WRITE_HTTP_STATUSES = new Set([502, 503, 504]);
+const AMBIGUOUS_WRITE_STATUSES = new Set([502, 503, 504]);
+const WRITE_NOTE = " Verify document state before retrying.";
 
 const ERROR_CODE_STATUS = new Map<string, number>([
   ["bad_request", 400],
@@ -58,57 +58,26 @@ const ERROR_CODE_STATUS = new Map<string, number>([
   ["service_unavailable", 503],
 ]);
 
-type SafeOutlineError = {
-  code?: string;
-  message?: string;
-  status?: number;
-};
-
-function formatNormalizedUrl(url: URL): string {
-  if (url.pathname === "/") {
-    return url.origin;
-  }
-  return `${url.origin}${url.pathname}`;
-}
+type SafeOutlineError = { code?: string; message?: string; status?: number };
 
 function normalizeApiBase(value: unknown): string {
-  const raw = requireString(value, "apiBase");
-  const parsed = validateBaseUrl(raw, { preservePath: true });
-  return formatNormalizedUrl(parsed);
-}
-
-function readAllowedApiBases(): string[] {
-  const rawItems = [
-    process.env.OUTLINE_ALLOWED_BASE_URLS ?? "",
-    process.env.OUTLINE_ALLOWED_API_BASES ?? "",
-  ]
-    .join(",")
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  if (rawItems.length === 0) {
-    return [];
-  }
-  const validated = rawItems.map((entry) =>
-    formatNormalizedUrl(validateBaseUrl(entry, { preservePath: true })),
+  return formatNormalizedBaseUrl(
+    validateBaseUrl(requireString(value, "apiBase"), { preservePath: true }),
   );
-  return parseAllowedBaseUrls(validated.join(","));
 }
 
 function authorizedBase(value: unknown): string {
-  const base = normalizeApiBase(value ?? DEFAULT_API_BASE);
-  if (base === DEFAULT_API_BASE) {
-    return base;
+  let raw = DEFAULT_API_BASE;
+  if (value !== undefined && value !== null) {
+    raw = requireString(value, "apiBase");
   }
-  const allowed = readAllowedApiBases();
-  if (!allowed.includes(base)) {
-    throw new Error(
-      "Self-hosted Outline requires its exact HTTPS API URL in OUTLINE_ALLOWED_BASE_URLS (or OUTLINE_ALLOWED_API_BASES) on the host",
-    );
-  }
-  return formatNormalizedUrl(
-    validateBaseUrl(base, { allowedOrigins: allowed, preservePath: true }),
-  );
+  return resolveAllowedBaseUrl(raw, {
+    builtinOrigins: [DEFAULT_API_BASE],
+    envVars: ["OUTLINE_ALLOWED_BASE_URLS", "OUTLINE_ALLOWED_API_BASES"],
+    exactMatch: true,
+    serviceName: "Outline",
+    fieldName: "apiBase",
+  });
 }
 
 function requireAccessToken(value: unknown): string {
@@ -121,52 +90,29 @@ function requireAccessToken(value: unknown): string {
   return token;
 }
 
-function requireNonBlankString(value: unknown, name: string): string {
+function requireNonBlank(value: unknown, name: string, maxLen: number): string {
   if (typeof value !== "string" || readOptionalString(value) === undefined) {
     throw new Error(`${name} must be a non-empty string`);
+  }
+  if (value.length > maxLen) {
+    throw new Error(`${name} exceeds ${String(maxLen)} characters`);
   }
   return value;
 }
 
-function safeInteger(
-  value: unknown,
-  name: string,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (value === undefined) {
-    return fallback;
+function assertOptionalBoolean(value: unknown, name: string): void {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new Error(`${name} must be a boolean`);
   }
-  if (
-    typeof value !== "number" ||
-    !Number.isSafeInteger(value) ||
-    value < min ||
-    value > max
-  ) {
-    throw new Error(
-      `${name} must be an integer between ${String(min)} and ${String(max)}`,
-    );
-  }
-  return value;
 }
 
 function createParameters(
   input: Record<string, unknown>,
 ): Record<string, unknown> {
-  const title = requireNonBlankString(input.title, "title");
-  const text = requireNonBlankString(input.text, "text");
-  if (title.length > MAX_TITLE_LENGTH || text.length > MAX_TEXT_LENGTH) {
-    throw new Error(
-      "Outline limits titles to 100 characters and document text to 1536000 characters",
-    );
-  }
-  if (input.publish !== undefined && typeof input.publish !== "boolean") {
-    throw new Error("publish must be a boolean");
-  }
+  assertOptionalBoolean(input.publish, "publish");
   const body: Record<string, unknown> = {
-    title,
-    text,
+    title: requireNonBlank(input.title, "title", MAX_TITLE_LENGTH),
+    text: requireNonBlank(input.text, "text", MAX_TEXT_LENGTH),
     publish: input.publish ?? false,
     collectionId: requireString(input.collectionId, "collectionId"),
   };
@@ -179,43 +125,26 @@ function createParameters(
   return body;
 }
 
-function deleteParameters(
-  input: Record<string, unknown>,
-): Record<string, unknown> {
-  if (input.confirmDelete !== true) {
-    throw new Error("confirmDelete must be true to delete a document");
-  }
-  return { id: requireString(input.id, "id"), permanent: false };
-}
-
-function parseEditMode(value: unknown): string | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (typeof value !== "string" || !VALID_EDIT_MODES.has(value)) {
-    throw new Error("editMode must be replace, append, or prepend");
-  }
-  return value;
-}
-
 function updateParameters(
   input: Record<string, unknown>,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = { id: requireString(input.id, "id") };
   if (input.title !== undefined) {
-    const title = requireNonBlankString(input.title, "title");
-    if (title.length > MAX_TITLE_LENGTH) {
-      throw new Error("title exceeds 100 characters");
-    }
-    body.title = title;
+    body.title = requireNonBlank(input.title, "title", MAX_TITLE_LENGTH);
   }
-  const editMode = parseEditMode(input.editMode);
+  if (
+    input.editMode !== undefined &&
+    (typeof input.editMode !== "string" ||
+      !VALID_EDIT_MODES.has(input.editMode))
+  ) {
+    throw new Error("editMode must be replace, append, or prepend");
+  }
   if (input.text !== undefined) {
     if (typeof input.text !== "string" || input.text.length > MAX_TEXT_LENGTH) {
       throw new Error("text must be Markdown up to 1536000 characters");
     }
     body.text = input.text;
-    body.editMode = editMode ?? "replace";
+    body.editMode = input.editMode ?? "replace";
   }
   if (input.publish !== undefined) {
     if (typeof input.publish !== "boolean") {
@@ -227,24 +156,39 @@ function updateParameters(
     throw new Error("Provide title, text, or publish to update");
   }
   if (input.lastRevision !== undefined) {
-    body.lastRevision = safeInteger(
-      input.lastRevision,
-      "lastRevision",
-      0,
-      0,
-      Number.MAX_SAFE_INTEGER,
-    );
+    body.lastRevision = requireSafeInt(input.lastRevision, "lastRevision", {
+      min: 0,
+    });
   }
   return body;
 }
 
-function listOrSearchParameters(
+function buildParameters(
   input: Record<string, unknown>,
   method: string,
 ): Record<string, unknown> {
+  if (method === "documents.info") {
+    return { id: requireString(input.id, "id") };
+  }
+  if (method === "documents.delete") {
+    if (input.confirmDelete !== true) {
+      throw new Error("confirmDelete must be true to delete a document");
+    }
+    return { id: requireString(input.id, "id"), permanent: false };
+  }
+  if (method === "documents.update") {
+    return updateParameters(input);
+  }
+  if (method === "documents.create") {
+    return createParameters(input);
+  }
   const body: Record<string, unknown> = {
-    limit: safeInteger(input.limit, "limit", 25, 1, 100),
-    offset: safeInteger(input.offset, "offset", 0, 0, Number.MAX_SAFE_INTEGER),
+    limit: requireSafeInt(input.limit, "limit", {
+      fallback: 25,
+      min: 1,
+      max: 100,
+    }),
+    offset: requireSafeInt(input.offset, "offset", { fallback: 0, min: 0 }),
   };
   if (method === "documents.search") {
     const query = requireString(input.query, "query");
@@ -261,26 +205,7 @@ function listOrSearchParameters(
   return body;
 }
 
-function buildParameters(
-  context: DesktopPluginCodeActionContext,
-  method: string,
-): Record<string, unknown> {
-  const { input } = context;
-  switch (method) {
-    case "documents.info":
-      return { id: requireString(input.id, "id") };
-    case "documents.delete":
-      return deleteParameters(input);
-    case "documents.update":
-      return updateParameters(input);
-    case "documents.create":
-      return createParameters(input);
-    default:
-      return listOrSearchParameters(input, method);
-  }
-}
-
-function redactErrorField(
+function redactField(
   value: unknown,
   maxChars: number,
   token: string,
@@ -289,65 +214,47 @@ function redactErrorField(
   if (raw === undefined) {
     return undefined;
   }
-  const formatted = formatRedactedHttpError(0, raw, {
-    maxBodyChars: maxChars,
+  const cleaned = redactText(raw, {
     secrets: [token],
+    collapseWhitespace: true,
+    maxChars,
   });
-  const prefix = "HTTP 0: ";
-  if (!formatted.startsWith(prefix)) {
-    return undefined;
-  }
-  return formatted.slice(prefix.length);
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
-function readValidErrorStatus(value: unknown): number | undefined {
-  if (
-    typeof value === "number" &&
-    Number.isInteger(value) &&
-    value >= 400 &&
-    value <= 599
-  ) {
-    return value;
-  }
-  return undefined;
-}
-
-function extractSafeOutlineError(
+function extractOutlineError(
   payload: Record<string, unknown>,
   token: string,
 ): SafeOutlineError {
-  const code = redactErrorField(
-    payload.error ?? payload.code,
-    MAX_ERROR_CODE_CHARS,
-    token,
-  );
-  const message = redactErrorField(
-    payload.message,
-    MAX_ERROR_MESSAGE_CHARS,
-    token,
-  );
-  const status = readValidErrorStatus(payload.status);
-  return { code, message, status };
+  const rawStatus = payload.status;
+  let status: number | undefined;
+  if (
+    typeof rawStatus === "number" &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 400 &&
+    rawStatus <= 599
+  ) {
+    status = rawStatus;
+  }
+  return {
+    code: redactField(payload.error ?? payload.code, 80, token),
+    message: redactField(payload.message, 240, token),
+    status,
+  };
 }
 
-function resolveApiErrorStatus(error: SafeOutlineError): number {
-  if (error.status !== undefined) {
-    return error.status;
-  }
-  if (error.code !== undefined) {
-    const mapped = ERROR_CODE_STATUS.get(error.code.toLowerCase());
-    if (mapped !== undefined) {
-      return mapped;
-    }
-  }
-  return 502;
-}
-
-function buildErrorSummary(
+function formatOutlineApiError(
   method: string,
   httpStatus: number | undefined,
   error: SafeOutlineError,
-): string {
+  headers?: Headers,
+  appendWriteNote = false,
+): DesktopPluginCodeActionHandlerResult {
+  let mappedStatus: number | undefined;
+  if (error.code !== undefined) {
+    mappedStatus = ERROR_CODE_STATUS.get(error.code.toLowerCase());
+  }
+  const status = httpStatus ?? error.status ?? mappedStatus ?? 502;
   const details: string[] = [];
   if (httpStatus !== undefined) {
     details.push(`HTTP ${String(httpStatus)}`);
@@ -355,21 +262,16 @@ function buildErrorSummary(
   if (error.code !== undefined) {
     details.push(error.code);
   }
-  const detailSuffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+  const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+  let summary = `Outline ${method} reported an API error`;
   if (error.message !== undefined) {
-    return `Outline ${method} failed${detailSuffix}: ${error.message}`;
+    summary = `Outline ${method} failed${suffix}: ${error.message}`;
+  } else if (suffix.length > 0) {
+    summary = `Outline ${method} failed${suffix}`;
   }
-  if (detailSuffix.length > 0) {
-    return `Outline ${method} failed${detailSuffix}`;
+  if (appendWriteNote) {
+    summary = `${summary}.${WRITE_NOTE}`;
   }
-  return `Outline ${method} reported an API error`;
-}
-
-function buildErrorData(
-  error: SafeOutlineError,
-  status: number,
-  headers?: Headers,
-): Record<string, unknown> | undefined {
   const data: Record<string, unknown> = {};
   if (error.code !== undefined) {
     data.error = error.code;
@@ -385,133 +287,92 @@ function buildErrorData(
       data.retryAfterMs = retryAfterMs;
     }
   }
-  if (Object.keys(data).length === 0) {
-    return undefined;
-  }
-  return data;
-}
-
-function writeReconciliationNote(
-  riskLevel: DesktopPluginActionRiskLevel,
-): string {
-  if (riskLevel === "write") {
-    return " Verify document state before retrying.";
-  }
-  return "";
-}
-
-function parseErrorBody(
-  bodyText: string | undefined,
-  method: string,
-  token: string,
-): SafeOutlineError {
-  if (bodyText === undefined) {
-    return {};
-  }
-  const parsed = parseJsonSafely(bodyText, `Outline ${method}`);
-  if (!parsed.ok) {
-    return {};
-  }
-  const record = readOptionalRecord(parsed.value);
-  if (record === undefined) {
-    return {};
-  }
-  return extractSafeOutlineError(record, token);
+  return pluginError(
+    status,
+    summary,
+    Object.keys(data).length > 0 ? data : undefined,
+  );
 }
 
 function handleFetchFailure(
   result: Extract<FetchJsonResult, { ok: false }>,
   method: string,
-  riskLevel: DesktopPluginActionRiskLevel,
+  isWrite: boolean,
   token: string,
 ): DesktopPluginCodeActionHandlerResult {
   if (result.status >= 400) {
-    const error = parseErrorBody(result.bodyText, method, token);
-    const baseSummary = buildErrorSummary(method, result.status, error);
-    let summary = baseSummary;
-    if (
-      riskLevel === "write" &&
-      AMBIGUOUS_WRITE_HTTP_STATUSES.has(result.status)
-    ) {
-      summary = `${baseSummary}.${writeReconciliationNote(riskLevel)}`;
+    let error: SafeOutlineError = {};
+    if (result.bodyText !== undefined) {
+      const parsed = parseJsonSafely(result.bodyText);
+      const record = parsed.ok ? readOptionalRecord(parsed.value) : undefined;
+      if (record !== undefined) {
+        error = extractOutlineError(record, token);
+      }
     }
-    const data = buildErrorData(error, result.status, result.headers);
-    return pluginError(result.status, summary, data);
-  }
-  const safeError =
-    redactErrorField(result.error, MAX_ERROR_MESSAGE_CHARS, token) ??
-    "Request failed.";
-  if (result.status >= 200 && result.status < 300) {
-    return pluginError(
-      502,
-      `${safeError}${writeReconciliationNote(riskLevel)}`,
+    return formatOutlineApiError(
+      method,
+      result.status,
+      error,
+      result.headers,
+      isWrite && AMBIGUOUS_WRITE_STATUSES.has(result.status),
     );
+  }
+  const note = isWrite ? WRITE_NOTE : "";
+  const safeError = redactField(result.error, 240, token) ?? "Request failed.";
+  if (result.status >= 200 && result.status < 300) {
+    return pluginError(502, `${safeError}${note}`);
   }
   if (result.timedOut === true) {
-    return pluginError(
-      504,
-      `Outline ${method} timed out.${writeReconciliationNote(riskLevel)}`,
-    );
+    return pluginError(504, `Outline ${method} timed out.${note}`);
   }
-  return pluginError(
-    502,
-    `Outline ${method} failed: ${safeError}${writeReconciliationNote(riskLevel)}`,
-  );
-}
-
-function handleDeletePayload(
-  payload: Record<string, unknown>,
-  documentId: unknown,
-  status: number,
-): DesktopPluginCodeActionHandlerResult {
-  if (payload.success === true) {
-    return pluginSuccess(
-      "Outline document moved to trash",
-      { id: documentId, deleted: true },
-      status,
-    );
-  }
-  return pluginSuccess(
-    "Outline documents.delete completed with warning: response did not confirm deletion; verify document state before retrying",
-    {
-      id: documentId,
-      deleted: false,
-      unconfirmed: true,
-      warning:
-        "Outline returned HTTP 2xx without success: true; verify document state before retrying.",
-    },
-    status,
-  );
+  return pluginError(502, `Outline ${method} failed: ${safeError}${note}`);
 }
 
 function handleSuccessPayload(
   result: Extract<FetchJsonResult, { ok: true }>,
   method: string,
-  riskLevel: DesktopPluginActionRiskLevel,
+  isWrite: boolean,
   body: Record<string, unknown>,
   token: string,
 ): DesktopPluginCodeActionHandlerResult {
   const payload = readOptionalRecord(result.data);
   if (payload === undefined) {
+    const note = isWrite ? WRITE_NOTE : "";
     return pluginError(
       502,
-      `Outline ${method} returned an invalid JSON response.${writeReconciliationNote(riskLevel)}`,
+      `Outline ${method} returned an invalid JSON response.${note}`,
     );
   }
   if (payload.ok === false || payload.success === false) {
-    const error = extractSafeOutlineError(payload, token);
-    const status = resolveApiErrorStatus(error);
-    const summary = buildErrorSummary(method, undefined, error);
-    const data = buildErrorData(error, status, result.headers);
-    return pluginError(status, summary, data);
+    return formatOutlineApiError(
+      method,
+      undefined,
+      extractOutlineError(payload, token),
+      result.headers,
+    );
   }
   if (method === "documents.delete") {
-    return handleDeletePayload(payload, body.id, result.status);
+    if (payload.success === true) {
+      return pluginSuccess(
+        "Outline document moved to trash",
+        { id: body.id, deleted: true },
+        result.status,
+      );
+    }
+    return pluginSuccess(
+      "Outline documents.delete completed with warning: response did not confirm deletion; verify document state before retrying",
+      {
+        id: body.id,
+        deleted: false,
+        unconfirmed: true,
+        warning:
+          "Outline returned HTTP 2xx without success: true; verify document state before retrying.",
+      },
+      result.status,
+    );
   }
-  const missingData =
-    !("data" in payload) || (riskLevel === "write" && payload.data === null);
-  if (missingData) {
-    if (riskLevel === "write") {
+  if (!("data" in payload) || (isWrite && payload.data === null)) {
+    if (isWrite) {
       return pluginSuccess(
         `Outline ${method} completed with warning: response omitted data; verify document state before retrying`,
         {
@@ -533,26 +394,6 @@ function handleSuccessPayload(
   );
 }
 
-function checkOperationPreflight(
-  context: DesktopPluginCodeActionContext,
-  method: string,
-): DesktopPluginCodeActionHandlerResult | undefined {
-  if (context.operation?.signal?.aborted === true) {
-    return pluginError(
-      502,
-      `Outline ${method} failed: HTTP request was cancelled.`,
-    );
-  }
-  const deadlineAt = context.operation?.deadlineAt;
-  if (
-    deadlineAt !== undefined &&
-    (!Number.isFinite(deadlineAt) || deadlineAt <= Date.now())
-  ) {
-    return pluginError(504, `Outline ${method} operation deadline exceeded`);
-  }
-  return undefined;
-}
-
 async function request(
   context: DesktopPluginCodeActionContext,
   method: string,
@@ -560,57 +401,38 @@ async function request(
 ): Promise<DesktopPluginCodeActionHandlerResult> {
   const base = authorizedBase(context.config?.endpoint ?? context.auth.apiBase);
   const token = requireAccessToken(context.auth.accessToken);
-  const body = buildParameters(context, method);
-  const preflightError = checkOperationPreflight(context, method);
-  if (preflightError !== undefined) {
-    return preflightError;
+  const body = buildParameters(context.input, method);
+  const preflight = checkOperationDeadline(context.operation);
+  if (preflight !== undefined) {
+    const status = preflight.kind === "timeout" ? 504 : 502;
+    return pluginError(
+      status,
+      `Outline ${method} failed: ${preflight.message}`,
+    );
   }
   const isRead = riskLevel === "read";
   const result = await fetchJson(`${base}/${method}`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
+    headers: { Authorization: `Bearer ${token}` },
     jsonBody: body,
     operation: context.operation,
-    timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
     maxBytes: MAX_RESPONSE_BYTES,
     idempotent: isRead,
-    maxRetries: isRead ? MAX_READ_RETRIES : 0,
-    baseBackoffMs: BASE_BACKOFF_MS,
-    maxBackoffMs: MAX_BACKOFF_MS,
     secrets: [token],
     label: `Outline ${method}`,
   });
   if (!result.ok) {
-    return handleFetchFailure(result, method, riskLevel, token);
+    return handleFetchFailure(result, method, !isRead, token);
   }
-  return handleSuccessPayload(result, method, riskLevel, body, token);
+  return handleSuccessPayload(result, method, !isRead, body, token);
 }
 
-function field(
-  key: string,
-  label: string,
-  required = false,
-): DesktopPluginFieldDefinition {
-  return { key, label, type: "string", required };
-}
-
-const pagination: DesktopPluginFieldDefinition[] = [
-  {
-    key: "limit",
-    label: "Page size (1-100)",
+const paginationFields: DesktopPluginFieldDefinition[] = [
+  pluginField("limit", "Page size (1-100)", {
     type: "number",
-    required: false,
     defaultValue: 25,
-  },
-  {
-    key: "offset",
-    label: "Offset",
-    type: "number",
-    required: false,
-    defaultValue: 0,
-  },
+  }),
+  pluginField("offset", "Offset", { type: "number", defaultValue: 0 }),
 ];
 
 function action(
@@ -638,12 +460,7 @@ export const plugin: DesktopCodePlugin = {
       configVersion: 1,
       destinationField: "endpoint",
       configFields: [
-        {
-          key: "endpoint",
-          label: "Instance URL",
-          type: "string",
-          required: true,
-        },
+        pluginField("endpoint", "Instance URL", { required: true }),
       ],
       resources: [
         { type: "document", stateVersion: 1, readActionId: "get_document" },
@@ -670,11 +487,13 @@ export const plugin: DesktopCodePlugin = {
     "Search Outline knowledge and create, read, update, and delete Markdown documents.",
   auth: {
     fields: [
-      { ...field("accessToken", "Outline API key", true), secret: true },
-      {
-        ...field("apiBase", "Outline API URL"),
+      pluginField("accessToken", "Outline API key", {
+        required: true,
+        secret: true,
+      }),
+      pluginField("apiBase", "Outline API URL", {
         defaultValue: DEFAULT_API_BASE,
-      },
+      }),
     ],
   },
   actions: [
@@ -682,36 +501,33 @@ export const plugin: DesktopCodePlugin = {
       "list_collections",
       "List Outline collections",
       "collections.list",
-      pagination,
+      paginationFields,
     ),
     action("list_documents", "List Outline documents", "documents.list", [
-      field("collectionId", "Collection ID"),
-      ...pagination,
+      pluginField("collectionId", "Collection ID"),
+      ...paginationFields,
     ]),
     action("search_documents", "Search Outline documents", "documents.search", [
-      field("query", "Search query", true),
-      field("collectionId", "Collection ID"),
-      ...pagination,
+      pluginField("query", "Search query", { required: true }),
+      pluginField("collectionId", "Collection ID"),
+      ...paginationFields,
     ]),
     action("get_document", "Read an Outline document", "documents.info", [
-      field("id", "Document ID or URL identifier", true),
+      pluginField("id", "Document ID or URL identifier", { required: true }),
     ]),
     action(
       "create_document",
       "Create an Outline document",
       "documents.create",
       [
-        field("collectionId", "Collection ID", true),
-        field("title", "Title", true),
-        field("text", "Markdown content", true),
-        field("parentDocumentId", "Parent document ID"),
-        {
-          key: "publish",
-          label: "Publish to the collection",
+        pluginField("collectionId", "Collection ID", { required: true }),
+        pluginField("title", "Title", { required: true }),
+        pluginField("text", "Markdown content", { required: true }),
+        pluginField("parentDocumentId", "Parent document ID"),
+        pluginField("publish", "Publish to the collection", {
           type: "boolean",
-          required: false,
           defaultValue: false,
-        },
+        }),
       ],
       "write",
     ),
@@ -720,26 +536,19 @@ export const plugin: DesktopCodePlugin = {
       "Update an Outline document",
       "documents.update",
       [
-        field("id", "Document ID", true),
-        field("title", "New title"),
-        field("text", "Markdown content"),
-        {
-          ...field("editMode", "Text edit mode"),
+        pluginField("id", "Document ID", { required: true }),
+        pluginField("title", "New title"),
+        pluginField("text", "Markdown content"),
+        pluginField("editMode", "Text edit mode", {
           enumValues: ["replace", "append", "prepend"],
           defaultValue: "replace",
-        },
-        {
-          key: "lastRevision",
-          label: "Expected revision (prevents overwriting newer edits)",
-          type: "number",
-          required: false,
-        },
-        {
-          key: "publish",
-          label: "Publish draft",
-          type: "boolean",
-          required: false,
-        },
+        }),
+        pluginField(
+          "lastRevision",
+          "Expected revision (prevents overwriting newer edits)",
+          { type: "number" },
+        ),
+        pluginField("publish", "Publish draft", { type: "boolean" }),
       ],
       "write",
     ),
@@ -748,13 +557,11 @@ export const plugin: DesktopCodePlugin = {
       "Move an Outline document to trash",
       "documents.delete",
       [
-        field("id", "Document ID", true),
-        {
-          key: "confirmDelete",
-          label: "Confirm deletion",
+        pluginField("id", "Document ID", { required: true }),
+        pluginField("confirmDelete", "Confirm deletion", {
           type: "boolean",
           required: true,
-        },
+        }),
       ],
       "write",
     ),

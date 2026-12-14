@@ -216,6 +216,27 @@ describe("Outline destination allowlist and HTTPS enforcement", () => {
     );
   });
 
+  it("refuses blank or non-string apiBase instead of falling back to hosted Outline", async () => {
+    const stub = installFetch([{ json: OUTLINE_OK_BODY }]);
+    const action = getAction("get_document");
+
+    for (const badApiBase of ["", "   ", 5, {}] as const) {
+      await expect(
+        Promise.resolve(
+          action.execute(
+            createTestActionContext({
+              pluginId: plugin.id,
+              actionId: "get_document",
+              auth: { accessToken: TOKEN, apiBase: badApiBase },
+              input: { id: "doc-1" },
+            }),
+          ),
+        ),
+      ).rejects.toThrow("apiBase is required.");
+    }
+    expect(stub.calls).toHaveLength(0);
+  });
+
   it("refuses unlisted self-hosted URLs and never leaks the token", async () => {
     process.env.OUTLINE_ALLOWED_BASE_URLS = "https://wiki.example.com/api";
     const stub = installFetch([{ json: OUTLINE_OK_BODY }]);
