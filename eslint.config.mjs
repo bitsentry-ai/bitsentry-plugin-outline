@@ -1,16 +1,30 @@
 import js from "@eslint/js";
+import { createPluginEslintConfig } from "@bitsentry/plugin-sdk/eslint";
 import globals from "globals";
-import tseslint from "typescript-eslint";
-import { readabilityConfigs } from "./scripts/eslint/readability-rules.mjs";
 
-export default tseslint.config(
-  { ignores: ["dist/**", "build/**", "node_modules/**"] },
-  js.configs.recommended,
-  ...tseslint.configs.recommended,
+export default [
+  ...createPluginEslintConfig({
+    tsconfigRootDir: import.meta.dirname,
+    ignores: ["build/**"],
+  }),
   {
-    files: ["src/**/*.ts", "scripts/**/*.mjs"],
-    languageOptions: { globals: globals.node },
-    rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "^_", argsIgnorePattern: "^_" }] },
+    ...js.configs.recommended,
+    files: ["scripts/**/*.mjs"],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: "module",
+      globals: globals.node,
+    },
+    rules: {
+      ...js.configs.recommended.rules,
+      "no-unused-vars": [
+        "error",
+        {
+          argsIgnorePattern: "^_",
+          varsIgnorePattern: "^_",
+          ignoreRestSiblings: true,
+        },
+      ],
+    },
   },
-  ...readabilityConfigs({ files: ["src/**/*.ts"] }),
-);
+];

@@ -10,9 +10,12 @@ and `pnpm-lock.yaml`, including when checked out under Desktop CE.
 
 ```sh
 pnpm --ignore-workspace install --frozen-lockfile
-pnpm --ignore-workspace run build
+pnpm --ignore-workspace run format
 pnpm --ignore-workspace run typecheck
 pnpm --ignore-workspace run lint
+pnpm --ignore-workspace run knip
+pnpm --ignore-workspace test
+pnpm --ignore-workspace run build
 ```
 
 The build validates the plugin against the published SDK schema, checks unique
@@ -21,13 +24,13 @@ action/field IDs, CRUD coverage, write labels, and matching versions. It produce
 `build/checksums.sha256`. CI uploads that directory as the `plugin` artifact.
 
 The SDK contract is `actions[]` with declared fields, `riskLevel`, and `execute`.
-Both plugins use `create_*`, `get_*`, `update_*`, and `delete_*` action IDs
-for CRUD, plus list/search and provider-specific actions. The SDK does not
-require every integration to expose CRUD methods. Host results use
-`pluginId`, `actionId`, `ok`, `status`, `summary`, and optional `data`. Provider
-payloads stay inside `data`. No SDK change is required. A type-only compatibility
-declaration accepts optional cancellation/deadlines from newer hosts while
-remaining compatible with the published SDK 0.1.0.
+Plugins use `create_*`, `get_*`, `update_*`, and `delete_*` action IDs for CRUD,
+plus list/search and provider-specific actions. The SDK does not require every
+integration to expose CRUD methods. Host results use `pluginId`, `actionId`,
+`ok`, `status`, `summary`, and optional `data`. Provider payloads stay inside
+`data`. This plugin targets `@bitsentry/plugin-sdk` `0.2.0` (contract version 2)
+for native persistence, operation cancellation/deadlines, HTTP safety, and
+parsing helpers.
 
 ## Install in BitSentry
 
@@ -61,15 +64,16 @@ from the file; it does not put credentials in command-line arguments.
 Auth file shape:
 
 ```json
-{"apiBase":"https://outline.example.com/api","accessToken":"YOUR_API_KEY"}
+{ "apiBase": "https://outline.example.com/api", "accessToken": "YOUR_API_KEY" }
 ```
 
 `apiBase` defaults to `https://app.getoutline.com/api`. For self-hosting, set
-`OUTLINE_ALLOWED_API_BASES` on the invoking host to the exact HTTPS API URL,
-including `/api` (comma-separated for multiple instances). Redirects are rejected.
+`OUTLINE_ALLOWED_BASE_URLS` (or backwards-compatible `OUTLINE_ALLOWED_API_BASES`)
+on the invoking host to the exact HTTPS API URL, including `/api`
+(comma-separated for multiple instances). Redirects are rejected.
 
 ```sh
-export OUTLINE_ALLOWED_API_BASES=https://outline.example.com/api
+export OUTLINE_ALLOWED_BASE_URLS=https://outline.example.com/api
 export BITSENTRY_PLUGIN_AUTH_FILE=/absolute/path/to/auth.local.json
 pnpm --ignore-workspace run debug --action list_collections --show-data
 pnpm --ignore-workspace run debug --action search_documents --input search.local.json --show-data
@@ -82,15 +86,15 @@ SDK summary/status. Results may contain internal document content. Writes requir
 
 ## Actions
 
-| Action | Main inputs | Risk |
-| --- | --- | --- |
-| `list_collections` | optional `limit`, `offset` | read |
-| `list_documents` | optional `collectionId`, `limit`, `offset` | read |
-| `search_documents` | `query`, optional `collectionId`, `limit`, `offset` | read |
-| `get_document` | `id` | read |
-| `create_document` | `collectionId`, `title`, `text`, optional `parentDocumentId`, `publish` | write |
-| `update_document` | `id`, at least one of `title`, `text`, `publish`; optional `editMode`, `lastRevision` | write |
-| `delete_document` | `id`, `confirmDelete: true` | write |
+| Action             | Main inputs                                                                           | Risk  |
+| ------------------ | ------------------------------------------------------------------------------------- | ----- |
+| `list_collections` | optional `limit`, `offset`                                                            | read  |
+| `list_documents`   | optional `collectionId`, `limit`, `offset`                                            | read  |
+| `search_documents` | `query`, optional `collectionId`, `limit`, `offset`                                   | read  |
+| `get_document`     | `id`                                                                                  | read  |
+| `create_document`  | `collectionId`, `title`, `text`, optional `parentDocumentId`, `publish`               | write |
+| `update_document`  | `id`, at least one of `title`, `text`, `publish`; optional `editMode`, `lastRevision` | write |
+| `delete_document`  | `id`, `confirmDelete: true`                                                           | write |
 
 Creation uses Markdown and defaults to an unpublished draft. Example:
 `{"collectionId":"YOUR_COLLECTION_UUID","title":"Incident review","text":"# Summary\n\nFindings and resolution.","publish":false}`.
@@ -100,10 +104,16 @@ empty `text` clears content. `editMode` supports replace/append/prepend.
 Deletion moves a document to trash; permanent deletion is not exposed.
 
 Pagination defaults to 25 results at offset 0, with a maximum page size of 100.
-Provider results contain `data` and `pagination`. Requests honor cancellation and
-deadlines, with a maximum 30-second timeout. HTTP errors return `ok: false`;
-429 results include `retryAfter`. No mutation retries are automatic. A timeout
-may follow a successful remote creation; reconcile before retrying.
+Search queries are capped at 500 characters and HTTP response bodies are capped
+at 4 MiB. Provider results contain `data` and `pagination`. Requests honor
+cancellation and deadlines, with a maximum 30-second timeout. Read actions
+automatically back off and retry transient 429/5xx responses (honoring
+`Retry-After`), while write actions are never automatically retried. HTTP and
+API errors return `ok: false` with redacted allowlisted error codes/messages
+(and `retryAfter` on 429). If a 2xx write response omits `data` or `success`,
+the plugin reports it as completed with a warning so callers reconcile before
+retrying. A timeout may follow a successful remote creation; reconcile before
+retrying.
 
 Check the key's endpoint scopes, collection access, destination allowlist, and
 HTTP status when debugging. No credentials or document bodies are logged by the
